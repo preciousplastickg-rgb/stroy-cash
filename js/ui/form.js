@@ -79,6 +79,23 @@ export function doneLink(href = '#/') {
   return el('a', { class: 'button button-primary', href, 'data-back': true }, 'Готово');
 }
 
+// One save at a time: a second tap while the first write is still running does
+// nothing, so a quick double tap cannot record an operation twice.
+export function oneAtATime(button, run) {
+  let busy = false;
+  return async (...args) => {
+    if (busy) return undefined;
+    busy = true;
+    button.disabled = true;
+    try {
+      return await run(...args);
+    } finally {
+      busy = false;
+      button.disabled = false;
+    }
+  };
+}
+
 // Runs a ledger write; warnings are asked one by one and the write is repeated.
 export async function withConfirmations(run) {
   const confirmed = [];

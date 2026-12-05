@@ -5,17 +5,19 @@ import {
   accountBalance, allBalances, createTransfer, isMoneyAccount, personName, sortAccounts, updateTransaction,
 } from '../ledger.js';
 import {
-  amountToTyping, formatMoney, formatRate, parseAmount, rateFromAmounts, todayIso,
+  RATE_ONE, amountToTyping, formatMoney, formatRate, parseAmount, parseRate, rateFromAmounts, todayIso,
 } from '../money.js';
 import { attachAmountInput } from '../ui/amount-input.js';
 import { setLeaveGuard } from '../nav.js';
 import { el } from '../ui/dom.js';
-import { amountBox, dateRow, doneLink, firstIssue, formHead, formRow, savedScreen, withConfirmations } from '../ui/form.js';
+import {
+  amountBox, dateRow, doneLink, firstIssue, formHead, formRow, oneAtATime, savedScreen, withConfirmations,
+} from '../ui/form.js';
 import { openPicker } from '../ui/picker.js';
 
 export function renderTransfer({ view, params, isCurrent }) {
   const editingId = params?.get('edit') ?? null;
-  const state = { from_id: params?.get('from') ?? null, to_id: null, date: todayIso() };
+  const state = { from_id: params?.get('from') ?? null, to_id: null, date: todayIso(), rate: null };
   const refs = {};
   const form = el('div', { class: 'form-body' });
   const error = el('p', { class: 'field-error', hidden: true });
@@ -23,14 +25,25 @@ export function renderTransfer({ view, params, isCurrent }) {
   const toAmountInput = el('input', { class: 'row-input wide', id: 'transfer-to-amount', type: 'text', inputMode: 'decimal', autocomplete: 'off', 'aria-label': 'Зачислено' });
   const feeInput = el('input', { class: 'row-input wide', id: 'transfer-fee', type: 'text', inputMode: 'decimal', autocomplete: 'off', placeholder: 'Нет', 'aria-label': 'Комиссия' });
   const rateNote = el('span', { class: 'row-note', 'data-testid': 'exchange-rate' });
+  // Dollars moved between two dollar accounts still need a rate for the totals in soms.
+  const rateInput = el('input', {
+    class: 'row-input', id: 'transfer-rate', type: 'text', inputMode: 'decimal', autocomplete: 'off', 'aria-label': 'Курс к сому',
+    onInput: () => {
+      state.rate = parseRate(rateInput.value);
+    },
+  });
   const comment = el('input', { class: 'input', type: 'text', placeholder: 'Комментарий', autocomplete: 'off', 'aria-label': 'Комментарий' });
-  const saveButton = el('button', { class: 'button button-primary button-save', type: 'button', onClick: save }, editingId ? 'Сохранить изменения' : 'Перевести');
+  const saveButton = el('button', { class: 'button button-primary button-save', type: 'button', onClick: () => saveOnce() }, editingId ? 'Сохранить изменения' : 'Перевести');
+  const saveOnce = oneAtATime(saveButton, save);
 
   attachAmountInput(toAmountInput, () => updateRate());
   attachAmountInput(feeInput);
 
-  const from = () => refs.accounts?.find((row) => row.id === state.from_id) ?? null;
-  const to = () => refs.accounts?.find((row) => row.id === state.to_id) ?? null;
+  // An edited transfer may involve an archived account: shown, not offered.
+  const from = () => refs.allAccounts?.find((row) => row.id === state.from_id) ?? null;
+  const to = () => refs.allAccounts?.find((row) => row.id === state.to_id) ?? null;
+  const dollarsOnly = () => from()?.currency === 'USD' && !isExchange();
+  const hasRate = () => state.rate > 0 && state.rate !== RATE_ONE;
   const isExchange = () => Boolean(from() && to()) && from().currency !== to().currency;
   const accountLabel = (row) => (row?.type === 'imprest' ? personName(row) : row?.name);
 
@@ -52,6 +65,7 @@ export function renderTransfer({ view, params, isCurrent }) {
       formRow({ name: 'to_account_id', label: 'Куда', value: accountLabel(target), note: target ? formatMoney(refs.balances.get(target.id), target.currency) : null, placeholder: 'Выберите счёт', onClick: () => pick('to_id', 'Куда') }),
       isExchange() && el('label', { class: 'form-row', 'data-name': 'to_amount' },
         el('span', { class: 'row-label' }, `Зачислено, ${target.currency === 'USD' ? '$' : 'сом'}`), toAmountInput, rateNote),
+      dollarsOnly() && el('label', { class: 'form-row', 'data-name': 'rate' }, el('span', { class: 'row-label' }, 'Курс к сому'), rateInput),
       !editingId && el('label', { class: 'form-row', 'data-name': 'fee' }, el('span', { class: 'row-label' }, 'Комиссия'), feeInput),
       dateRow({
         name: 'date',
@@ -80,6 +94,10 @@ export function renderTransfer({ view, params, isCurrent }) {
     });
     if (picked) {
       state[key] = picked;
+      if (dollarsOnly() && !hasRate()) {
+        state.rate = refs.lastRate;
+        rateInput.value = state.rate ? formatRate(state.rate) : '';
+      }
       render();
     }
   }
@@ -93,7 +111,7 @@ export function renderTransfer({ view, params, isCurrent }) {
       to_account_id: state.to_id,
       amount: parseAmount(amount.input.value),
       to_amount: exchange ? parseAmount(toAmountInput.value) : undefined,
-      rate: !exchange && from()?.currency === 'USD' ? refs.lastRate : undefined,
+      rate: dollarsOnly() ? state.rate : undefined,
       fee: parseAmount(feeInput.value) ?? 0,
       description: comment.value.trim(),
     };
@@ -127,17 +145,21 @@ export function renderTransfer({ view, params, isCurrent }) {
       db.accounts.toArray(), allBalances(), getSettings(), editingId ? db.transactions.get(editingId) : null,
     ]);
     if (!isCurrent()) return;
-    refs.accounts = sortAccounts(accounts.filter((row) => isMoneyAccount(row) && !row.is_archived));
+    refs.allAccounts = sortAccounts(accounts.filter(isMoneyAccount));
+    refs.accounts = refs.allAccounts.filter((row) => !row.is_archived);
     refs.balances = balances;
     refs.lastRate = settings.last_usd_rate;
     if (editing) {
-      Object.assign(state, { from_id: editing.account_id, to_id: editing.to_account_id, date: editing.date });
+      // The operation keeps its own rate: editing a comment does not revalue it.
+      Object.assign(state, { from_id: editing.account_id, to_id: editing.to_account_id, date: editing.date, rate: editing.rate });
       amount.input.value = amountToTyping(editing.amount);
       toAmountInput.value = amountToTyping(editing.to_amount);
       comment.value = editing.description;
     } else if (params?.get('from')) {
       state.to_id = refs.accounts.find((row) => row.type === 'cash' && row.currency === 'KGS')?.id ?? null;
     }
+    if (dollarsOnly() && !hasRate()) state.rate = refs.lastRate;
+    rateInput.value = state.rate ? formatRate(state.rate) : '';
     render();
   }
 

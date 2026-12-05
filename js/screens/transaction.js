@@ -58,11 +58,12 @@ export function renderTransaction({ view, params, isCurrent }) {
   const urls = [];
 
   async function show() {
-    const [tx, photos, history, accounts, objects, categories, counterparties] = await Promise.all([
+    const [tx, photos, history, accounts, objects, categories, counterparties, children] = await Promise.all([
       db.transactions.get(id),
       db.attachments.where('transaction_id').equals(id).toArray(),
       db.audit_log.where({ table_name: 'transactions', row_id: id }).sortBy('at'),
       db.accounts.toArray(), db.objects.toArray(), db.categories.toArray(), db.counterparties.toArray(),
+      db.transactions.where('parent_transaction_id').equals(id).toArray(),
     ]);
     if (!isCurrent()) return;
     if (!tx) {
@@ -78,12 +79,27 @@ export function renderTransaction({ view, params, isCurrent }) {
     const closed = await isMonthClosed(tx.date);
     if (!isCurrent()) return;
     const fromBarter = Boolean(tx.barter_asset_id);
+    // A loan repayment is not a purchase: the expense form does not fit it.
+    const repayment = tx.source_kind === 'repayment';
+    // A surplus found at month closing is not an income the form can describe.
+    const surplus = tx.type === 'income' && refs.categories.get(tx.category_id)?.code === 'cash_discrepancy';
+    const fixedForm = repayment || surplus;
     const editRoute = { expense: 'expense/new', income: 'income', transfer: 'transfer' }[tx.type];
+    // The fee that goes with the transfer: posted and not corrected yet. Reversal
+    // takes it only from an open month; an opposite operation is made for it anyway.
+    const pendingFees = children.filter((row) => row.type === 'expense' && row.status === 'posted' && !row.reversed_by_id && !row.reversal_of_id);
+    const fees = [];
+    const closedFees = [];
+    for (const row of pendingFees) (await isMonthClosed(row.date) ? closedFees : fees).push(row);
+    if (!isCurrent()) return;
+    const numbers = (rows) => rows.map((row) => `№${row.number}`).join(', ');
+    const feeNote = (fees.length > 0 ? ` Комиссия ${numbers(fees)} тоже.` : '')
+      + (closedFees.length > 0 ? ` Комиссия ${numbers(closedFees)} в закрытом месяце останется: исправьте её обратной операцией из её карточки.` : '');
 
     async function reverse() {
       const reason = await askReason({
         title: 'Сторно операции',
-        message: `Операция №${tx.number} исчезнет из сумм и останется в журнале зачёркнутой.`,
+        message: `Операция №${tx.number} исчезнет из сумм и останется в журнале зачёркнутой.${feeNote}`,
         confirmLabel: 'Сторнировать',
       });
       if (!reason) return;
@@ -100,7 +116,7 @@ export function renderTransaction({ view, params, isCurrent }) {
     async function reverseOpposite() {
       const reason = await askReason({
         title: 'Обратная операция',
-        message: `Месяц закрыт, операция №${tx.number} не изменится. Обратная операция запишется сегодняшней датой в открытый месяц, затем внесите правильную операцию.`,
+        message: `Месяц закрыт, операция №${tx.number} не изменится. Обратная операция запишется сегодняшней датой в открытый месяц, затем внесите правильную операцию.${pendingFees.length > 0 ? ' Для комиссии тоже будет обратная операция.' : ''}`,
         confirmLabel: 'Создать',
       });
       if (!reason) return;
@@ -149,9 +165,11 @@ export function renderTransaction({ view, params, isCurrent }) {
       }, 'Исправить обратной операцией'),
       tx.reversed_by_id && el('a', { class: 'button', href: `#/tx?id=${tx.reversed_by_id}` }, 'Открыть обратную операцию'),
       tx.reversal_of_id && el('a', { class: 'button', href: `#/tx?id=${tx.reversal_of_id}` }, 'Открыть исходную операцию'),
-      !closed && !reversed && !fromBarter && !tx.reversal_of_id && el('div', { class: 'tx-actions' },
-        el('a', { class: 'button', href: `#/${editRoute}?edit=${id}`, 'data-action': 'edit' }, 'Изменить'),
+      !closed && !reversed && !fromBarter && !tx.reversal_of_id && !tx.reversed_by_id && el('div', { class: 'tx-actions' },
+        !fixedForm && el('a', { class: 'button', href: `#/${editRoute}?edit=${id}`, 'data-action': 'edit' }, 'Изменить'),
         el('button', { class: 'button danger-button', type: 'button', 'data-action': 'reverse', onClick: reverse }, 'Сторно')),
+      repayment && !closed && !reversed && el('p', { class: 'stub-note' }, 'Возврат денег исправляется сторно и новым возвратом из карточки того, кому вернули.'),
+      surplus && !closed && !reversed && el('p', { class: 'stub-note' }, 'Корректировка при закрытии месяца исправляется сторно.'),
       fromBarter && el('p', { class: 'stub-note' }, 'Операция бартера. Она меняется из карточки машины.'),
       el('section', { class: 'card' },
         el('div', { class: 'card-head' }, el('h2', {}, 'История изменений')),

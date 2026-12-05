@@ -9,7 +9,9 @@ import {
 import { amountToTyping, formatMoney, formatRate, parseAmount, parseRate, todayIso } from '../money.js';
 import { setLeaveGuard } from '../nav.js';
 import { el } from '../ui/dom.js';
-import { amountBox, dateRow, doneLink, firstIssue, formHead, formRow, savedScreen, withConfirmations } from '../ui/form.js';
+import {
+  amountBox, dateRow, doneLink, firstIssue, formHead, formRow, oneAtATime, savedScreen, withConfirmations,
+} from '../ui/form.js';
 import { openPicker } from '../ui/picker.js';
 
 const CUSTOMER_MONEY = /^оплата (заказчика|за квартиры)/i;
@@ -31,9 +33,13 @@ export function renderIncome({ view, params, isCurrent }) {
       state.rate = parseRate(rateInput.value);
     },
   });
-  const saveButton = el('button', { class: 'button button-primary button-save', type: 'button', onClick: save }, editingId ? 'Сохранить изменения' : 'Сохранить');
+  const saveButton = el('button', { class: 'button button-primary button-save', type: 'button', onClick: () => saveOnce() }, editingId ? 'Сохранить изменения' : 'Сохранить');
+  const saveOnce = oneAtATime(saveButton, save);
 
-  const account = () => refs.accounts?.find((row) => row.id === state.account_id) ?? null;
+  // An edited operation may sit on an archived account or a finished object: shown,
+  // not offered.
+  const account = () => refs.allAccounts?.find((row) => row.id === state.account_id) ?? null;
+  const objectLabel = (id) => refs.objects.find((row) => row.id === id)?.label ?? refs.objectNames.get(id);
   const fromAccount = () => refs.accounts?.find((row) => row.id === state.from_id) ?? null;
   const isFromCash = () => !editingId && state.source_kind === 'company';
 
@@ -45,13 +51,27 @@ export function renderIncome({ view, params, isCurrent }) {
     if (!account() || !fits(account())) state.account_id = refs.accounts.find(fits)?.id ?? null;
   }
 
+  // A rate already typed stays when the account changes to another dollar one.
+  function defaultRate() {
+    if (account()?.currency !== 'USD') state.rate = null;
+    else if (!(state.rate > 0)) state.rate = refs.lastRate;
+    rateInput.value = state.rate ? formatRate(state.rate) : '';
+  }
+
+  // keepTargetValid may switch the account; the rate goes with it.
+  function keepTargetAndRate() {
+    const before = state.account_id;
+    keepTargetValid();
+    if (state.account_id !== before) defaultRate();
+  }
+
   function hideError() {
     error.hidden = true;
   }
 
   function render() {
     const current = account();
-    const category = refs.categories.find((row) => row.id === state.category_id);
+    const category = refs.allCategories.find((row) => row.id === state.category_id);
     const source = INCOME_SOURCES.find((row) => row.code === state.source_kind);
     amount.setCurrency(current?.currency);
     form.replaceChildren(...[el('section', { class: 'form-chips', 'data-name': 'source_kind' },
@@ -80,14 +100,14 @@ export function renderIncome({ view, params, isCurrent }) {
       formRow({
         name: 'object_id',
         label: 'Объект',
-        value: refs.objects.find((row) => row.id === state.object_id)?.label,
+        value: objectLabel(state.object_id),
         placeholder: category?.code === 'customer_payment' ? 'Обязательно' : 'Необязательно',
         onClick: pickObject,
       }),
       source.person && formRow({
         name: 'counterparty_id',
         label: source.person,
-        value: refs.counterparties.find((row) => row.id === state.counterparty_id)?.label,
+        value: refs.counterparties.find((row) => row.id === state.counterparty_id)?.label ?? refs.counterpartyNames.get(state.counterparty_id),
         placeholder: isOwedSource(state.source_kind) ? 'Обязательно' : 'Необязательно',
         onClick: pickCounterparty,
       }),
@@ -118,7 +138,7 @@ export function renderIncome({ view, params, isCurrent }) {
   function setSource(code) {
     state.source_kind = code;
     if (!INCOME_SOURCES.find((row) => row.code === code).person) state.counterparty_id = null;
-    keepTargetValid();
+    keepTargetAndRate();
     render();
   }
 
@@ -130,7 +150,7 @@ export function renderIncome({ view, params, isCurrent }) {
     });
     if (!picked) return;
     state.from_id = picked;
-    keepTargetValid();
+    keepTargetAndRate();
     render();
   }
 
@@ -162,7 +182,7 @@ export function renderIncome({ view, params, isCurrent }) {
   async function pickCounterparty() {
     const { type } = INCOME_SOURCES.find((item) => item.code === state.source_kind);
     // Money for an apartment comes from its buyer, not from a customer of the object.
-    const category = refs.categories.find((row) => row.id === state.category_id)?.name ?? state.category_text;
+    const category = refs.allCategories.find((row) => row.id === state.category_id)?.name ?? state.category_text;
     const newType = type === 'customer' && /квартир/i.test(category) ? 'buyer' : type;
     const picked = await openPicker({
       title: 'От кого',
@@ -196,8 +216,7 @@ export function renderIncome({ view, params, isCurrent }) {
     });
     if (!picked) return;
     state.account_id = picked;
-    state.rate = account().currency === 'USD' ? refs.lastRate : null;
-    rateInput.value = state.rate ? formatRate(state.rate) : '';
+    defaultRate();
     render();
   }
 
@@ -261,11 +280,15 @@ export function renderIncome({ view, params, isCurrent }) {
     ]);
     if (!isCurrent()) return;
     const byLabel = (a, b) => a.label.localeCompare(b.label, 'ru');
-    refs.accounts = sortAccounts(accounts.filter((row) => isMoneyAccount(row) && !row.is_archived && row.type !== 'imprest'));
+    refs.allAccounts = sortAccounts(accounts.filter((row) => isMoneyAccount(row) && row.type !== 'imprest'));
+    refs.accounts = refs.allAccounts.filter((row) => !row.is_archived);
     refs.balances = balances;
     refs.lastRate = settings.last_usd_rate;
     refs.objects = objects.filter((row) => row.status === 'active').map((row) => ({ id: row.id, label: row.name })).sort(byLabel);
-    refs.categories = categories.filter((row) => row.parent_id && !row.is_archived).sort((a, b) => a.position - b.position);
+    refs.objectNames = new Map(objects.map((row) => [row.id, row.name]));
+    refs.allCategories = categories.filter((row) => row.parent_id);
+    refs.categories = refs.allCategories.filter((row) => !row.is_archived).sort((a, b) => a.position - b.position);
+    refs.counterpartyNames = new Map(counterparties.map((row) => [row.id, row.name]));
     const payers = counterparties.filter((row) => !row.is_archived).sort((a, b) => {
       const rank = (row) => (['buyer', 'customer', 'founder', 'lender'].includes(row.type) ? 0 : 1);
       return rank(a) - rank(b) || a.name.localeCompare(b.name, 'ru');
@@ -273,10 +296,17 @@ export function renderIncome({ view, params, isCurrent }) {
     refs.counterparties = payers.map((row) => ({ id: row.id, label: row.name, sub: row.note }));
     const received = incomes.filter((tx) => tx.type === 'income' && tx.status === 'posted');
     refs.lastObjects = new Map(received.reverse().filter((tx) => tx.counterparty_id && tx.object_id).map((tx) => [tx.counterparty_id, tx.object_id]));
-    state.account_id = received.at(-1)?.account_id ?? refs.accounts.find((row) => row.type === 'bank')?.id ?? refs.accounts[0]?.id ?? null;
+    const last = received.at(-1)?.account_id;
+    state.account_id = (refs.accounts.some((row) => row.id === last) ? last : null)
+      ?? refs.accounts.find((row) => row.type === 'bank')?.id ?? refs.accounts[0]?.id ?? null;
     state.from_id = refs.accounts.find((row) => row.type === 'cash' && row.currency === 'KGS')?.id ?? refs.accounts[0]?.id ?? null;
     keepTargetValid();
+    // A dollar account chosen by default gets the last rate, as one chosen by hand.
+    defaultRate();
     if (editing) {
+      // The operation keeps its own rate, whatever account the form showed first.
+      const own = refs.allAccounts.find((row) => row.id === editing.account_id);
+      if (own?.currency === 'USD' && editing.rate) refs.lastRate = editing.rate;
       Object.assign(state, {
         account_id: editing.account_id,
         category_id: editing.category_id,
@@ -285,7 +315,7 @@ export function renderIncome({ view, params, isCurrent }) {
         date: editing.date,
         source_kind: editing.source_kind ?? 'customer',
         due_date: editing.due_date,
-        rate: account()?.currency === 'USD' ? editing.rate : null,
+        rate: own?.currency === 'USD' ? editing.rate : null,
       });
       amount.input.value = amountToTyping(editing.amount);
       comment.value = editing.description;

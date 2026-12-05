@@ -4,7 +4,7 @@ import {
   db, deleteRow, getSettings, insertRow, updateRow,
 } from './db.js';
 import {
-  RATE_ONE, amountInWords, computeAmountKgs, formatMoney, formatRate, monthOf, rateFromAmounts, toKgs, todayIso,
+  RATE_ONE, amountInWords, computeAmountKgs, formatDate, formatMoney, formatRate, monthOf, rateFromAmounts, toKgs, todayIso,
 } from './money.js';
 
 export const DOC_TYPES = [
@@ -150,6 +150,13 @@ function effectOn(tx, accountId) {
   return tx ? applyToBalance(0, accountId, { ...tx, status: 'posted' }) : 0;
 }
 
+// A transfer within one currency credits exactly what it debits (SPEC §4).
+function creditedAmount(draft, account, toAccount) {
+  if (draft.type !== 'transfer') return null;
+  if (account && toAccount && account.currency === toAccount.currency) return draft.amount;
+  return draft.to_amount ?? draft.amount;
+}
+
 // `replaced` is the operation being edited: its old effect does not count.
 async function checkOutflow(account, outflow, errors, warnings, replaced = null) {
   if (account.type === 'barter') return;
@@ -168,6 +175,23 @@ async function checkOutflow(account, outflow, errors, warnings, replaced = null)
       title: 'Счёт уйдёт в минус',
       message: `На счёте «${account.name}» ${available}, после операции остаток станет ${formatMoney(balance - outflow, account.currency)}.`,
     });
+  }
+}
+
+// Every account the operation touches, before and after an edit, is checked where
+// the operation takes money away (SPEC §6). `replacing` is the operation being edited:
+// an edit that leaves an account as it was asks nothing about it.
+async function checkBalances(draft, account, toAccount, errors, warnings) {
+  const replaced = draft.replacing ?? null;
+  const next = { ...draft, to_amount: creditedAmount(draft, account, toAccount) };
+  const touched = [account, toAccount].filter(Boolean);
+  for (const id of [replaced?.account_id, replaced?.to_account_id]) {
+    if (id && !touched.some((row) => row.id === id)) touched.push(await db.accounts.get(id));
+  }
+  for (const row of touched.filter(Boolean)) {
+    const after = effectOn(next, row.id) - (row.id === account.id ? draft.fee ?? 0 : 0);
+    if (after - effectOn(replaced, row.id) >= 0) continue;
+    await checkOutflow(row, -after, errors, warnings, replaced);
   }
 }
 
@@ -205,13 +229,16 @@ function resolveRate(draft, account, toAccount) {
 }
 
 // Returns { errors, warnings }. errors carry `field` for the form, warnings
-// carry `code` and require explicit confirmation.
-export async function checkTransaction(draft) {
+// carry `code` and require explicit confirmation. `replacing` in the draft is the
+// posted operation being edited. keepPlanDate: a plan keeps the date it already has,
+// even when that date has passed.
+export async function checkTransaction(draft, { keepPlanDate = false } = {}) {
   const errors = [];
   const warnings = [];
   const missing = (field, message) => errors.push({ field, code: 'required', message });
   const planned = draft.status === 'planned';
   const debt = draft.plan_kind === 'debt';
+  const replaced = draft.replacing ?? null;
 
   const amountOk = Number.isSafeInteger(draft.amount) && draft.amount > 0;
   if (!amountOk) missing('amount', 'Укажите сумму');
@@ -219,14 +246,26 @@ export async function checkTransaction(draft) {
   const account = draft.account_id ? await db.accounts.get(draft.account_id) : null;
   if (!account) missing('account_id', draft.type === 'transfer' ? 'Укажите, с какого счёта' : 'Укажите счёт');
 
+  // An unpaid debt is dated by the day of purchase; a paid one by the day of payment.
+  const openDebt = debt && planned;
   if (!draft.date) {
     missing('date', 'Укажите дату');
-  } else if (!debt && planned !== (draft.date > todayIso())) {
+  } else if (openDebt) {
+    // Goods already taken: the day of purchase cannot be ahead. A debt an older
+    // version saved with a later date keeps it.
+    if (draft.date > todayIso() && !keepPlanDate) {
+      errors.push({ field: 'date', code: 'future_date', message: 'Дата покупки не может быть в будущем' });
+    }
+  } else if (planned !== (draft.date > todayIso()) && !(planned && keepPlanDate)) {
     errors.push({
       field: 'date',
       code: planned ? 'plan_needs_future_date' : 'future_date',
       message: planned ? 'Запланировать можно только на будущую дату' : 'Дата не может быть в будущем',
     });
+  }
+  const datesChanged = !replaced || draft.date !== replaced.date || draft.cost_date !== replaced.cost_date;
+  if (draft.date && draft.cost_date && !planned && draft.date < draft.cost_date && datesChanged) {
+    errors.push({ field: 'date', code: 'paid_before_taken', message: `Оплата не может быть раньше покупки (${formatDate(draft.cost_date)})` });
   }
 
   let toAccount = null;
@@ -234,7 +273,7 @@ export async function checkTransaction(draft) {
   if (draft.date && debt && await isMonthClosed(draft.date)) errors.push(MONTH_CLOSED);
   if (draft.replacing && await isMonthClosed(draft.replacing.date)) errors.push(MONTH_CLOSED);
 
-  if (debt && draft.due_date && draft.date && draft.due_date < draft.date) {
+  if (openDebt && draft.due_date && draft.date && draft.due_date < draft.date) {
     errors.push({ field: 'due_date', code: 'due_before_date', message: 'Срок не может быть раньше даты покупки' });
   }
 
@@ -244,6 +283,22 @@ export async function checkTransaction(draft) {
     if (toAccount && toAccount.id === draft.account_id) {
       errors.push({ field: 'to_account_id', code: 'same_account', message: 'Счета должны быть разными' });
     }
+  }
+
+  // An archived account takes no new operations; one already on it may still be
+  // edited. A transfer may only settle it: bring its balance to zero, not past.
+  const archived = async (row, field, change) => {
+    if (!row?.is_archived || [replaced?.account_id, replaced?.to_account_id].includes(row.id)) return;
+    if (draft.type === 'transfer' && amountOk) {
+      const balance = await accountBalance(row.id);
+      if (balance * change < 0 && Math.abs(change) <= Math.abs(balance)) return;
+    }
+    errors.push({ field, code: 'account_archived', message: `Счёт «${accountName(row)}» в архиве. Выберите другой счёт.` });
+  };
+  await archived(account, 'account_id', -((draft.amount ?? 0) + (draft.fee ?? 0)));
+
+  if (draft.type === 'transfer') {
+    await archived(toAccount, 'to_account_id', creditedAmount(draft, account, toAccount) ?? 0);
     if (account && toAccount && account.currency !== toAccount.currency) {
       const toAmountOk = Number.isSafeInteger(draft.to_amount) && draft.to_amount > 0;
       if (!toAmountOk) missing('to_amount', 'Укажите, сколько зачислено');
@@ -272,23 +327,13 @@ export async function checkTransaction(draft) {
     const rate = resolveRate(draft, account, toAccount);
     const usedUsd = account.currency === 'USD' || toAccount?.currency === 'USD';
     if (usedUsd && !(rate > 0) && amountOk) missing('rate', 'Укажите курс к сому');
-    if (usedUsd) checkRateJump(rate, await getSettings(), warnings);
+    // Editing an old operation at its own rate is not a new rate.
+    if (usedUsd && rate !== replaced?.rate) checkRateJump(rate, await getSettings(), warnings);
 
     if (amountOk) {
-      const replaced = draft.replacing ?? null;
-      if (draft.type !== 'income' && !planned) {
-        await checkOutflow(account, draft.amount + (draft.fee ?? 0), errors, warnings, replaced);
-      }
-      if (replaced) {
-        if (draft.type === 'income') await checkOutflow(account, -draft.amount, errors, warnings, replaced);
-        if (draft.type === 'transfer' && toAccount) {
-          await checkOutflow(toAccount, -(draft.to_amount ?? draft.amount), errors, warnings, replaced);
-        }
-        if (replaced.account_id !== account.id) {
-          await checkOutflow(await db.accounts.get(replaced.account_id), 0, errors, warnings, replaced);
-        }
-      }
-      if (draft.amount > LARGE_AMOUNT[account.currency]) {
+      if (!planned) await checkBalances(draft, account, toAccount, errors, warnings);
+      const sameAmount = replaced?.account_id === account.id && replaced.amount === draft.amount;
+      if (draft.amount > LARGE_AMOUNT[account.currency] && !sameAmount) {
         warnings.push({
           code: 'large_amount',
           title: 'Проверьте сумму',
@@ -302,8 +347,8 @@ export async function checkTransaction(draft) {
   return { errors, warnings };
 }
 
-async function assertAllowed(draft, confirmed) {
-  const { errors, warnings } = await checkTransaction(draft);
+async function assertAllowed(draft, confirmed, options) {
+  const { errors, warnings } = await checkTransaction(draft, options);
   if (errors.length > 0) throw new LedgerError('invalid', errors);
   const unconfirmed = warnings.filter((warning) => !confirmed.includes(warning.code));
   if (unconfirmed.length > 0) throw new LedgerError('needs_confirmation', unconfirmed);
@@ -320,7 +365,7 @@ async function rememberUsdRate(rate) {
 }
 
 function transactionFields(draft, account, toAccount) {
-  const toAmount = draft.type === 'transfer' ? (draft.to_amount ?? draft.amount) : null;
+  const toAmount = creditedAmount(draft, account, toAccount);
   const rate = resolveRate(draft, account, toAccount);
   return {
     type: draft.type,
@@ -472,6 +517,13 @@ export async function payPlannedExpense(id, draft, { confirmed = [], photos = []
   return ledgerTransaction([], async () => {
     const planned = await plannedRow(id);
     const resolved = await resolveNames({ ...draft, type: 'expense', status: undefined });
+    // A debt an older version saved with a future date is bought today at the latest.
+    const takenOn = planned.plan_kind === 'debt' && planned.date > todayIso() ? todayIso() : planned.date;
+    if (planned.plan_kind === 'debt' && resolved.date && resolved.date < takenOn) {
+      throw new LedgerError('invalid', [{
+        field: 'date', code: 'paid_before_taken', message: `Оплата не может быть раньше покупки (${formatDate(takenOn)})`,
+      }]);
+    }
     const handedOver = Boolean(sourceAccountId) && sourceAccountId !== resolved.account_id;
     if (handedOver) {
       await createTransfer({
@@ -490,7 +542,7 @@ export async function payPlannedExpense(id, draft, { confirmed = [], photos = []
       due_date: planned.due_date,
       // A debt is a cost of the object from the day of purchase, `date` is now the
       // day the money left.
-      cost_date: planned.plan_kind === 'debt' ? planned.date : null,
+      cost_date: planned.plan_kind === 'debt' ? takenOn : null,
       number: await nextNumber(),
       status: 'posted',
     }, 'pay');
@@ -546,6 +598,44 @@ function definedFields(draft) {
   return Object.fromEntries(Object.entries(draft).filter(([, value]) => value !== undefined));
 }
 
+// The bank fee a transfer created (SPEC §5.5), still in the sums and not yet
+// corrected by an opposite operation.
+async function feesOf(transferId) {
+  const rows = await db.transactions.where('parent_transaction_id').equals(transferId).toArray();
+  return rows.filter((tx) => tx.type === 'expense' && tx.status === 'posted' && !tx.reversed_by_id && !tx.reversal_of_id);
+}
+
+// Founder money and loans: what went back can never be more than what came in.
+// The state is taken before a write and checked after it, inside the same
+// transaction, so a failure undoes the write. A debt an older version left below
+// zero may only get better.
+async function lenderState(rows) {
+  const ids = new Set(rows
+    .filter((tx) => tx && (isOwedSource(tx.source_kind) || tx.source_kind === 'repayment'))
+    .map((tx) => tx.counterparty_id).filter(Boolean));
+  const before = new Map();
+  if (ids.size > 0) {
+    for (const entry of await lenderBalances()) {
+      if (ids.has(entry.counterparty_id)) before.set(entry.counterparty_id, entry.by_currency);
+    }
+  }
+  return { ids, before };
+}
+
+async function assertLendersNotOverpaid({ ids, before }) {
+  if (ids.size === 0) return;
+  for (const entry of (await lenderBalances()).filter((row) => ids.has(row.counterparty_id))) {
+    const was = before.get(entry.counterparty_id) ?? { KGS: 0, USD: 0 };
+    const currency = ['KGS', 'USD'].find((code) => entry.by_currency[code] < 0 && entry.by_currency[code] < was[code]);
+    if (!currency) continue;
+    throw new LedgerError('invalid', [{
+      field: 'amount',
+      code: 'over_owed',
+      message: `Вернули бы больше, чем получили, на ${formatMoney(-entry.by_currency[currency], currency)}. Сначала сторнируйте лишний возврат.`,
+    }]);
+  }
+}
+
 // Editing a posted operation: same checks as saving, old and new values go to
 // audit_log. amount_kgs changes only because the operation itself changed.
 export async function updateTransaction(id, draft, { confirmed = [], photos = [] } = {}) {
@@ -554,22 +644,49 @@ export async function updateTransaction(id, draft, { confirmed = [], photos = []
     if (old?.status !== 'posted') {
       throw new LedgerError('invalid', [{ code: 'not_posted', message: 'Эту операцию нельзя изменить' }]);
     }
-    const resolved = await resolveNames({ ...old, ...definedFields(draft), status: undefined, type: old.type });
-    await assertAllowed({ ...resolved, replacing: old }, confirmed);
+    if (old.reversed_by_id || old.reversal_of_id) {
+      throw new LedgerError('invalid', [{ code: 'already_reversed', message: 'Эта операция уже исправлена обратной операцией' }]);
+    }
+    const changes = definedFields(draft);
+    // Returning a loan is never a cost of an object (SPEC §6).
+    if (old.source_kind === 'repayment') changes.object_id = null;
+    const resolved = await resolveNames({ ...old, ...changes, status: undefined, type: old.type });
+    // A fee still on the transfer's account follows it to another account of the
+    // same currency (SPEC §5.5). A fee moved apart by hand, or in a closed month, stays.
+    const following = [];
+    if (old.type === 'transfer' && resolved.account_id !== old.account_id) {
+      for (const feeRow of await feesOf(id)) {
+        if (feeRow.account_id === old.account_id && !(await isMonthClosed(feeRow.date))) following.push(feeRow);
+      }
+    }
+    if (following.length > 0) {
+      const [from, before] = await Promise.all([db.accounts.get(resolved.account_id), db.accounts.get(old.account_id)]);
+      if (from && from.currency !== before.currency) {
+        throw new LedgerError('invalid', [{
+          field: 'account_id', code: 'fee_currency', message: 'У перевода есть комиссия в другой валюте. Сторнируйте перевод и внесите его заново.',
+        }]);
+      }
+    }
+    const fee = following.reduce((sum, row) => sum + row.amount, 0);
+    const lenders = await lenderState([old, resolved]);
+    await assertAllowed({ ...resolved, fee, replacing: old }, confirmed);
     const account = await db.accounts.get(resolved.account_id);
     const toAccount = resolved.to_account_id ? await db.accounts.get(resolved.to_account_id) : null;
     const row = await updateRow('transactions', id, transactionFields(resolved, account, toAccount));
+    for (const feeRow of following) await updateRow('transactions', feeRow.id, { account_id: row.account_id });
+    await assertLendersNotOverpaid(lenders);
     await savePhotos(id, photos);
     return row;
   });
 }
 
-// Changing a plan or a debt before it is paid: no money moves yet.
+// Changing a plan or a debt before it is paid: no money moves yet. An overdue plan
+// may keep its date.
 export async function updatePlannedExpense(id, draft, { confirmed = [], photos = [] } = {}) {
   return ledgerTransaction([], async () => {
     const planned = await plannedRow(id);
     const resolved = await resolveNames({ ...planned, ...definedFields(draft), type: 'expense', status: 'planned' });
-    await assertAllowed(resolved, confirmed);
+    await assertAllowed(resolved, confirmed, { keepPlanDate: resolved.date === planned.date });
     const account = await db.accounts.get(resolved.account_id);
     const row = await updateRow('transactions', id, transactionFields(resolved, account, null));
     await savePhotos(id, photos);
@@ -599,11 +716,23 @@ export async function reverseTransaction(id, reason) {
     if (tx.status !== 'posted') {
       throw new LedgerError('invalid', [{ code: 'already_reversed', message: 'Операция уже сторнирована' }]);
     }
+    if (tx.reversed_by_id) {
+      throw new LedgerError('invalid', [{ code: 'already_reversed', message: 'У этой операции уже есть обратная операция' }]);
+    }
     if (await isMonthClosed(tx.date)) throw new LedgerError('invalid', [MONTH_CLOSED]);
     await checkReversal(tx);
+    const lenders = await lenderState([tx]);
     const row = await updateRow('transactions', id, {
       status: 'reversed', reversal_reason: reason.trim(), reversed_at: new Date().toISOString(),
     }, 'reverse');
+    // The bank fee of a transfer entered by mistake goes with it.
+    for (const fee of tx.type === 'transfer' ? await feesOf(id) : []) {
+      if (await isMonthClosed(fee.date)) continue;
+      await updateRow('transactions', fee.id, {
+        status: 'reversed', reversal_reason: `Сторно перевода №${tx.number}: ${reason.trim()}`, reversed_at: new Date().toISOString(),
+      }, 'reverse');
+    }
+    await assertLendersNotOverpaid(lenders);
     if (tx.recurring_instance_id) {
       await updateRow('recurring_instances', tx.recurring_instance_id, { status: 'pending', transaction_id: null });
     }
@@ -617,8 +746,42 @@ export async function reverseTransaction(id, reason) {
   });
 }
 
+async function writeOpposite(tx, reason, date, parentId = null) {
+  const transfer = tx.type === 'transfer';
+  const draft = {
+    ...tx,
+    type: transfer ? 'transfer' : tx.type === 'expense' ? 'income' : 'expense',
+    date,
+    account_id: transfer ? tx.to_account_id : tx.account_id,
+    to_account_id: transfer ? tx.account_id : null,
+    amount: transfer ? tx.to_amount : tx.amount,
+    to_amount: transfer ? tx.amount : null,
+    description: `Обратная к №${tx.number}: ${reason}`,
+    reversal_of_id: tx.id,
+    recurring_instance_id: null,
+    plan_kind: null,
+    due_date: null,
+    cost_date: null,
+    parent_transaction_id: parentId ?? tx.parent_transaction_id,
+  };
+  const account = await db.accounts.get(draft.account_id);
+  const toAccount = transfer ? await db.accounts.get(draft.to_account_id) : null;
+  const fields = transactionFields(draft, account, toAccount);
+  // An exact mirror, even of a transfer an older version saved with uneven sums.
+  if (transfer) fields.to_amount = tx.amount;
+  const row = await insertRow('transactions', {
+    ...fields,
+    reversal_kind: tx.type,
+    number: await nextNumber(),
+    status: 'posted',
+  });
+  await updateRow('transactions', tx.id, { reversed_by_id: row.id }, 'reverse_link');
+  return row;
+}
+
 // Closed month: the original stays as it is and the correction goes into the open
-// month, so the closed report does not change (SPEC §6).
+// month, so the closed report does not change (SPEC §6). A transfer's fee gets its
+// own opposite operation.
 export async function reverseWithOpposite(id, reason, date = todayIso()) {
   return ledgerTransaction([], async () => {
     const tx = await db.transactions.get(id);
@@ -630,31 +793,10 @@ export async function reverseWithOpposite(id, reason, date = todayIso()) {
     }
     if (await isMonthClosed(date)) throw new LedgerError('invalid', [MONTH_CLOSED]);
     await checkReversal(tx);
-    const transfer = tx.type === 'transfer';
-    const draft = {
-      ...tx,
-      type: transfer ? 'transfer' : tx.type === 'expense' ? 'income' : 'expense',
-      date,
-      account_id: transfer ? tx.to_account_id : tx.account_id,
-      to_account_id: transfer ? tx.account_id : null,
-      amount: transfer ? tx.to_amount : tx.amount,
-      to_amount: transfer ? tx.amount : null,
-      description: `Обратная к №${tx.number}: ${reason.trim()}`,
-      reversal_of_id: tx.id,
-      recurring_instance_id: null,
-      plan_kind: null,
-      due_date: null,
-      cost_date: null,
-    };
-    const account = await db.accounts.get(draft.account_id);
-    const toAccount = transfer ? await db.accounts.get(draft.to_account_id) : null;
-    const row = await insertRow('transactions', {
-      ...transactionFields(draft, account, toAccount),
-      reversal_kind: tx.type,
-      number: await nextNumber(),
-      status: 'posted',
-    });
-    await updateRow('transactions', id, { reversed_by_id: row.id }, 'reverse_link');
+    const lenders = await lenderState([tx]);
+    const row = await writeOpposite(tx, reason.trim(), date);
+    for (const fee of tx.type === 'transfer' ? await feesOf(id) : []) await writeOpposite(fee, reason.trim(), date, row.id);
+    await assertLendersNotOverpaid(lenders);
     return row;
   });
 }
@@ -769,11 +911,15 @@ export async function createRepayment({ counterparty_id: counterpartyId, account
   });
 }
 
+// A name typed as a new person: the same person on record is reused, and one in
+// the archive comes back from it, since money goes through them again.
 export async function createPerson(name) {
   return db.transaction('rw', db.accounts, db.audit_log, async () => {
     const accounts = await db.accounts.where('type').equals('imprest').toArray();
     const key = normalizeName(name);
-    return accounts.find((row) => normalizeName(personName(row)) === key) ?? insertRow('accounts', {
+    const found = accounts.find((row) => normalizeName(personName(row)) === key);
+    if (found?.is_archived) return updateRow('accounts', found.id, { is_archived: false }, 'restore');
+    return found ?? insertRow('accounts', {
       name: `Подотчёт: ${tidyName(name)}`, type: 'imprest', currency: 'KGS', opening_balance: 0, opening_date: todayIso(), is_archived: false,
     });
   });

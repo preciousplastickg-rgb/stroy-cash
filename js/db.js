@@ -34,8 +34,16 @@ export function nowIso() {
   return new Date().toISOString();
 }
 
+// Log times only go forward: two changes in the same millisecond still show in the
+// order they were made, since the history is sorted by `at`.
+let lastAuditMs = 0;
+function auditTime() {
+  lastAuditMs = Math.max(Date.now(), lastAuditMs + 1);
+  return new Date(lastAuditMs).toISOString();
+}
+
 async function writeAudit(tableName, rowId, action, before, after) {
-  const at = nowIso();
+  const at = auditTime();
   await db.audit_log.add({
     id: newId(),
     table_name: tableName,

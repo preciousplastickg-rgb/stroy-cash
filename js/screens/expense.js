@@ -15,7 +15,7 @@ import {
 import { attachAmountInput } from '../ui/amount-input.js';
 import { confirmSheet } from '../ui/confirm.js';
 import { el } from '../ui/dom.js';
-import { backButton, dateRow } from '../ui/form.js';
+import { backButton, dateRow, withConfirmations } from '../ui/form.js';
 import { compressPhoto } from '../ui/photo.js';
 import { openPicker } from '../ui/picker.js';
 import { toast } from '../ui/toast.js';
@@ -122,8 +122,12 @@ export function renderExpense({ view, isCurrent, params }) {
     updateConversion();
   });
 
-  const account = () => refs.accounts?.find((row) => row.id === state.account_id) ?? null;
+  // Archived accounts, finished objects and archived names are not offered, but an
+  // operation that already has them still shows them.
+  const account = () => refs.allAccounts?.find((row) => row.id === state.account_id) ?? null;
   const byId = (rows, id) => rows.find((row) => row.id === id);
+  const usableAccount = (id) => (refs.accounts.some((row) => row.id === id) ? id : null);
+  const objectLabel = (id) => byId(refs.objectItems, id)?.label ?? refs.objectNames.get(id) ?? '';
   const isDebt = () => state.mode === 'debt';
   const isPlanning = () => !payingId && !editingId && !isDebt() && state.date > todayIso();
   const isPerson = (row) => row?.type === 'imprest';
@@ -180,11 +184,11 @@ export function renderExpense({ view, isCurrent, params }) {
   }
 
   function categoryName() {
-    return byId(refs.categoryItems, state.category_id)?.label ?? state.category_text;
+    return byId(refs.categoryItems, state.category_id)?.label ?? refs.categoryNames.get(state.category_id) ?? state.category_text;
   }
 
   function counterpartyName() {
-    return byId(refs.counterpartyItems, state.counterparty_id)?.label ?? state.counterparty_text;
+    return byId(refs.counterpartyItems, state.counterparty_id)?.label ?? refs.counterpartyNames.get(state.counterparty_id) ?? state.counterparty_text;
   }
 
   function comboRow(combo) {
@@ -223,7 +227,7 @@ export function renderExpense({ view, isCurrent, params }) {
 
   function objectRow() {
     if (state.object_id) {
-      return row({ name: 'object_id', label: 'Объект', value: byId(refs.objectItems, state.object_id).label, onClick: pickObject });
+      return row({ name: 'object_id', label: 'Объект', value: objectLabel(state.object_id), onClick: pickObject });
     }
     const order = [...new Set([...refs.recent.object_ids, ...refs.objectItems.map((item) => item.id)])];
     const rows = order.map((id) => byId(refs.objectItems, id)).filter(Boolean);
@@ -399,11 +403,14 @@ export function renderExpense({ view, isCurrent, params }) {
     view.scrollTop = scroller;
   }
 
+  // A name taken out of use is not filled in: the row would hide it.
+  const activeCounterparty = (id) => (byId(refs.counterpartyItems, id) ? id : null);
+
   function chooseCombo(combo) {
     state.category_id = combo.category_id;
     state.category_text = '';
     state.object_id = combo.object_id;
-    state.counterparty_id = combo.counterparty_id;
+    state.counterparty_id = activeCounterparty(combo.counterparty_id);
     state.counterparty_text = '';
     delete state.errors.category_id;
     delete state.errors.object_id;
@@ -427,7 +434,7 @@ export function renderExpense({ view, isCurrent, params }) {
     const known = refs.recent.combos.find((combo) => combo.category_id === categoryId);
     if (!known) return;
     if (!state.object_id && byId(refs.objectItems, known.object_id)) state.object_id = known.object_id;
-    if (!state.counterparty_id && !state.counterparty_text) state.counterparty_id = known.counterparty_id;
+    if (!state.counterparty_id && !state.counterparty_text) state.counterparty_id = activeCounterparty(known.counterparty_id);
   }
 
   async function pickCategory() {
@@ -466,8 +473,9 @@ export function renderExpense({ view, isCurrent, params }) {
     state.counterparty_id = id;
     state.counterparty_text = '';
     const defaults = await counterpartyDefaults(id);
-    if (!state.object_id) state.object_id = defaults?.object_id ?? null;
-    if (!categoryName()) state.category_id = defaults?.category_id ?? null;
+    // Only what can be chosen here: not a finished object, not a hidden article.
+    if (!state.object_id && byId(refs.objectItems, defaults?.object_id)) state.object_id = defaults.object_id;
+    if (!categoryName() && byId(refs.categoryItems, defaults?.category_id)) state.category_id = defaults.category_id;
     delete state.errors.object_id;
     delete state.errors.category_id;
     renderKeepingScroll();
@@ -513,6 +521,7 @@ export function renderExpense({ view, isCurrent, params }) {
 
   async function addPerson(name) {
     const person = await createPerson(name);
+    refs.allAccounts = sortAccounts([...refs.allAccounts.filter((row) => row.id !== person.id), person]);
     if (!byId(refs.accounts, person.id)) refs.accounts = sortAccounts([...refs.accounts, person]);
     refs.balances.set(person.id, refs.balances.get(person.id) ?? 0);
     return person.id;
@@ -614,7 +623,10 @@ export function renderExpense({ view, isCurrent, params }) {
     state.errors = {};
     for (const issue of issues) state.errors[issue.field] = issue.message;
     showErrors();
-    if (state.errors.date) toast(state.errors.date);
+    // A message with no line of its own on the form (the date in the header, an
+    // archived account) is said in a toast: the button never fails silently.
+    const unseen = issues.find((issue) => issue.field !== 'amount' && !form.querySelector(`[data-name="${issue.field}"] .field-error`));
+    if (unseen) toast(unseen.message);
     const first = FIELD_ORDER.find((name) => state.errors[name]);
     if (first === 'amount') view.scrollTop = 0;
     else form.querySelector(`[data-name="${first}"]`)?.scrollIntoView({ block: 'center' });
@@ -644,7 +656,12 @@ export function renderExpense({ view, isCurrent, params }) {
       await state.photoJob?.catch(() => {});
       const values = draft();
       // When the money is handed to a person first, its source is what gets checked.
-      const checked = payingId && state.source_account_id ? { ...values, account_id: state.source_account_id } : values;
+      // An edit is checked against the operation it replaces, as the ledger does.
+      const checked = {
+        ...values,
+        account_id: payingId && state.source_account_id ? state.source_account_id : values.account_id,
+        replacing: editingId ? refs.existing : undefined,
+      };
       const { errors, warnings } = await checkTransaction(checked);
       if (errors.length > 0) {
         showIssues(errors);
@@ -670,8 +687,11 @@ export function renderExpense({ view, isCurrent, params }) {
     }
   }
 
-  // A plan or a debt changes without paying: same fields, no money moves.
+  // A plan or a debt changes without paying: same fields, no money moves. A large
+  // amount or a new rate is asked about, as on saving.
   async function savePlanChanges() {
+    if (state.saving) return;
+    state.saving = true;
     const values = {
       ...draft(),
       date: plan.plan_kind === 'debt' ? plan.date : state.plan_date,
@@ -679,13 +699,21 @@ export function renderExpense({ view, isCurrent, params }) {
       doc_type: state.doc_type,
       status: undefined,
     };
+    const photos = state.photos.map((photo) => photo.blob);
     try {
-      await updatePlannedExpense(payingId, values, { confirmed: ['large_amount', 'rate_jump'], photos: state.photos.map((photo) => photo.blob) });
+      const saved = await withConfirmations((options) => updatePlannedExpense(payingId, values, { ...options, photos }));
+      if (!saved) return;
       toast('Изменения сохранены');
       goBack('/');
     } catch (error) {
-      if (!(error instanceof LedgerError)) throw error;
-      showIssues(error.issues);
+      if (error instanceof LedgerError) {
+        showIssues(error.issues);
+      } else {
+        console.error(error);
+        toast('Не удалось сохранить. Данные формы на месте, попробуйте ещё раз.');
+      }
+    } finally {
+      state.saving = false;
     }
   }
 
@@ -695,8 +723,11 @@ export function renderExpense({ view, isCurrent, params }) {
     view.replaceChildren(el('div', { class: 'saved' }, ...content, savedActions()));
   }
 
+  // The saved row knows its account; the form may have shown none (an archived one).
+  const accountOf = async (row) => byId(refs.allAccounts, row.account_id) ?? db.accounts.get(row.account_id);
+
   async function showSaved(row) {
-    const current = account();
+    const current = await accountOf(row);
     const balance = await accountBalance(current.id);
     if (!isCurrent()) return;
     finish(
@@ -710,19 +741,20 @@ export function renderExpense({ view, isCurrent, params }) {
     );
   }
 
-  function showPlanned(row) {
+  async function showPlanned(row) {
+    const current = await accountOf(row);
     if (!isCurrent()) return;
     finish(
       el('p', { class: 'saved-label' }, 'Запланировано на'),
       el('p', { class: 'saved-date', 'data-testid': 'saved-planned' }, formatDate(row.date)),
       el('p', { class: 'saved-hint' }, 'Остаток не изменился. За 7 дней расход появится в «К оплате»'),
-      el('dl', { class: 'saved-facts' }, el('dt', {}, 'Сумма'), el('dd', {}, formatMoney(row.amount, account().currency))),
+      el('dl', { class: 'saved-facts' }, el('dt', {}, 'Сумма'), el('dd', {}, formatMoney(row.amount, current.currency))),
     );
   }
 
-  function showDebt(row) {
+  async function showDebt(row) {
+    const current = await accountOf(row);
     if (!isCurrent()) return;
-    const current = account();
     finish(
       el('p', { class: 'saved-label' }, 'Долг записан'),
       el('p', { class: 'saved-date', 'data-testid': 'saved-debt' }, formatMoney(row.amount, current.currency)),
@@ -796,7 +828,7 @@ export function renderExpense({ view, isCurrent, params }) {
   function fillFromTemplate(template) {
     amountInput.value = amountToTyping(template.amount);
     Object.assign(state, {
-      account_id: template.account_id,
+      account_id: usableAccount(template.account_id),
       object_id: template.object_id,
       category_id: template.category_id,
       counterparty_id: template.counterparty_id,
@@ -808,7 +840,7 @@ export function renderExpense({ view, isCurrent, params }) {
   function fillFromPlan() {
     amountInput.value = amountToTyping(plan.amount);
     Object.assign(state, {
-      account_id: plan.account_id,
+      account_id: usableAccount(plan.account_id),
       object_id: plan.object_id,
       category_id: plan.category_id,
       counterparty_id: plan.counterparty_id,
@@ -845,19 +877,23 @@ export function renderExpense({ view, isCurrent, params }) {
     const template = instance ? await db.recurring_templates.get(instance.template_id) : null;
     if (!isCurrent()) return;
     const groups = new Map(categories.map((row) => [row.id, row.name]));
-    refs.accounts = sortAccounts(accounts.filter((row) => isMoneyAccount(row) && !row.is_archived));
+    refs.allAccounts = sortAccounts(accounts.filter(isMoneyAccount));
+    refs.accounts = refs.allAccounts.filter((row) => !row.is_archived);
     refs.balances = balances;
     refs.recent = recent;
     refs.lastRate = settings.last_usd_rate;
+    refs.existing = existing;
     refs.objectItems = objects.filter((row) => row.status === 'active').map((row) => ({ id: row.id, label: row.name })).sort(byLabel);
+    refs.objectNames = new Map(objects.map((row) => [row.id, row.name]));
     refs.categoryItems = categories
       .filter((row) => row.kind === 'expense' && row.parent_id && !row.is_archived && row.code !== 'loan_repayment')
       .sort((a, b) => a.position - b.position)
       .map((row) => ({ id: row.id, label: shortName(row.name), sub: row.name !== shortName(row.name) ? row.name : null, group: groups.get(row.parent_id) }));
+    refs.categoryNames = new Map(categories.map((row) => [row.id, shortName(row.name)]));
     refs.counterpartyItems = counterpartyItems(counterparties);
+    refs.counterpartyNames = new Map(counterparties.map((row) => [row.id, row.name]));
 
-    const usable = refs.accounts.some((row) => row.id === recent.account_id);
-    state.account_id = usable ? recent.account_id : refs.accounts[0]?.id ?? null;
+    state.account_id = usableAccount(recent.account_id) ?? refs.accounts[0]?.id ?? null;
     if (editingId && existing) {
       fillFromOperation(existing);
       state.stored_photos = storedPhotos;

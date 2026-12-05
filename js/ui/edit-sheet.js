@@ -8,7 +8,7 @@ import { ensureCounterparty } from '../ledger.js';
 import { amountToTyping, formatRate, formatTyping, parseAmount, parseRate } from '../money.js';
 import { confirmSheet } from './confirm.js';
 import { el } from './dom.js';
-import { firstIssue, withConfirmations } from './form.js';
+import { firstIssue, oneAtATime, withConfirmations } from './form.js';
 import { openPicker } from './picker.js';
 import { openSheet } from './sheet.js';
 
@@ -107,6 +107,9 @@ export function editSheet({ title, fields, saveLabel = 'Сохранить', onS
   return new Promise((resolve) => {
     const controls = new Map(fields.map((field) => [field.key, control(field)]));
     const error = el('p', { class: 'field-error', hidden: true });
+    const saveButton = el('button', { class: 'button button-primary', type: 'button', 'data-action': 'sheet-save', onClick: () => saveOnce() }, saveLabel);
+    // A double tap must not record a car, a payment or a directory entry twice.
+    const saveOnce = oneAtATime(saveButton, save);
 
     async function save() {
       const values = Object.fromEntries(fields.map((field) => [field.key, readValue(field, controls.get(field.key))]));
@@ -140,7 +143,7 @@ export function editSheet({ title, fields, saveLabel = 'Сохранить', onS
           controls.get(field.key),
           field.hint && el('span', { class: 'field-hint' }, field.hint)))),
         error,
-        el('div', { class: 'sheet-save-bar' }, el('button', { class: 'button button-primary', type: 'button', 'data-action': 'sheet-save', onClick: save }, saveLabel)),
+        el('div', { class: 'sheet-save-bar' }, saveButton),
         secondAction && el('button', { class: 'list-action', type: 'button', 'data-action': 'sheet-second', onClick: () => secondAction.run() }, secondAction.label),
         // One action or several (an article: to the archive, delete).
         [extraAction].flat().filter(Boolean).map((action) => el('button', {

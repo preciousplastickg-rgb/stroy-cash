@@ -9,7 +9,7 @@ import { attachAmountInput } from '../ui/amount-input.js';
 import { confirmSheet } from '../ui/confirm.js';
 import { setLeaveGuard } from '../nav.js';
 import { el } from '../ui/dom.js';
-import { backButton } from '../ui/form.js';
+import { backButton, oneAtATime } from '../ui/form.js';
 import { openPicker } from '../ui/picker.js';
 import { toast } from '../ui/toast.js';
 
@@ -23,13 +23,16 @@ export function renderIssue({ view, params, isCurrent }) {
   const amountError = el('p', { class: 'field-error', hidden: true });
   const comment = el('input', { class: 'input', type: 'text', placeholder: 'На что выдаём', autocomplete: 'off', 'aria-label': 'На что выдаём' });
   const form = el('div', { class: 'form-body' });
-  const saveButton = el('button', { class: 'button button-primary button-save', type: 'button', onClick: save }, 'Выдать');
+  const saveButton = el('button', { class: 'button button-primary button-save', type: 'button', onClick: () => saveOnce() }, 'Выдать');
+  const saveOnce = oneAtATime(saveButton, save);
 
   attachAmountInput(amountInput, () => {
     amountError.hidden = true;
   });
 
-  const person = () => refs.people?.find((row) => row.id === state.person_id) ?? null;
+  // A person in the archive is shown when the page was opened for them (to give back
+  // their own money they spent), never offered in the list.
+  const person = () => refs.allPeople?.find((row) => row.id === state.person_id) ?? null;
   const source = () => refs.sources?.find((row) => row.id === state.source_id) ?? null;
 
   function row({ name, label, value, placeholder, note, onClick }) {
@@ -62,6 +65,7 @@ export function renderIssue({ view, params, isCurrent }) {
         })),
       comment,
       state.errors.to_account_id && el('p', { class: 'field-error' }, state.errors.to_account_id),
+      state.errors.account_id && el('p', { class: 'field-error' }, state.errors.account_id),
     ].filter(Boolean));
   }
 
@@ -79,6 +83,7 @@ export function renderIssue({ view, params, isCurrent }) {
     if (picked.create) {
       const created = await createPerson(picked.create);
       if (!refs.people.some((item) => item.id === created.id)) refs.people.push(created);
+      refs.allPeople = [...refs.allPeople.filter((item) => item.id !== created.id), created];
       state.person_id = created.id;
     } else {
       state.person_id = picked;
@@ -99,10 +104,14 @@ export function renderIssue({ view, params, isCurrent }) {
     }
   }
 
+  // Amount, person and account have a place on the form; anything else (a closed
+  // month) is said in a toast, so the button never silently does nothing.
   function showIssues(errors) {
     state.errors = Object.fromEntries(errors.map((issue) => [issue.field, issue.message]));
     amountError.hidden = !state.errors.amount;
     amountError.textContent = state.errors.amount ?? '';
+    const elsewhere = errors.find((issue) => !['amount', 'to_account_id', 'account_id'].includes(issue.field));
+    if (elsewhere) toast(elsewhere.message);
     render();
   }
 
@@ -123,17 +132,26 @@ export function renderIssue({ view, params, isCurrent }) {
     for (const warning of warnings) {
       if (!(await confirmSheet({ title: warning.title, amount: warning.amount, message: warning.message }))) return;
     }
+    let saved;
     try {
-      const saved = await createTransfer(draft, { confirmed: warnings.map((warning) => warning.code) });
-      await showDone(saved);
+      saved = await createTransfer(draft, { confirmed: warnings.map((warning) => warning.code) });
     } catch (error) {
-      if (!(error instanceof LedgerError)) throw error;
-      toast(error.message);
+      if (error instanceof LedgerError && error.kind === 'invalid') {
+        showIssues(error.issues);
+      } else if (error instanceof LedgerError) {
+        toast(error.message);
+      } else {
+        console.error(error);
+        toast('Не удалось сохранить. Попробуйте ещё раз.');
+      }
+      return;
     }
+    // Saved: whatever happens while the result is shown, it is not a failed save.
+    await showDone(saved).catch((error) => console.error(error));
   }
 
   async function showDone(saved) {
-    const current = person();
+    const current = await db.accounts.get(saved.to_account_id);
     const balance = await accountBalance(current.id);
     if (!isCurrent()) return;
     setLeaveGuard(null);
@@ -169,6 +187,7 @@ export function renderIssue({ view, params, isCurrent }) {
     if (!isCurrent()) return;
     const sorted = sortAccounts(accounts.filter((account) => !account.is_archived && account.currency === 'KGS'));
     refs.people = sorted.filter((account) => account.type === 'imprest');
+    refs.allPeople = accounts.filter((account) => account.type === 'imprest');
     refs.sources = sorted.filter((account) => account.type !== 'imprest' && account.type !== 'barter');
     refs.balances = balances;
     state.source_id = refs.sources[0]?.id ?? null;
