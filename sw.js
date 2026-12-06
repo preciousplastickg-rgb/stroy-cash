@@ -1,6 +1,6 @@
 // Cache-first service worker. The cache name follows the app version: bump VERSION
 // together with js/version.js on every release, tests/pwa.test.js checks both.
-const VERSION = '1.7.0';
+const VERSION = '1.7.1';
 const CACHE = `stroy-cash-${VERSION}`;
 
 const PRECACHE = [
@@ -86,8 +86,9 @@ self.addEventListener('message', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
+    // Only this app's old versions: other apps on the same github.io origin keep theirs.
     const names = await caches.keys();
-    await Promise.all(names.filter((name) => name !== CACHE).map((name) => caches.delete(name)));
+    await Promise.all(names.filter((name) => name.startsWith('stroy-cash-') && name !== CACHE).map((name) => caches.delete(name)));
     await self.clients.claim();
   })());
 });
